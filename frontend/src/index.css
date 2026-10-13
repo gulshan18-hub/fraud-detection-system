@@ -1,0 +1,45 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html {
+    @apply text-ink-900;
+  }
+  body {
+    @apply bg-paper font-sans antialiased;
+  }
+  /* Visible keyboard focus everywhere, styled rather than removed */
+  :focus-visible {
+    outline: 2px solid #12172b;
+    outline-offset: 2px;
+  }
+  table {
+    @apply w-full border-collapse;
+  }
+  ::selection {
+    background-color: #12172b;
+    color: #f6f7fa;
+  }
+}
+
+@layer components {
+  .input {
+    @apply mt-1 w-full border border-line bg-panel px-3 py-2 text-sm text-ink-900 placeholder:text-ink-400 focus:border-ink-600;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+/* Tabular figures wherever a number needs to line up in a column */
+.font-mono {
+  font-variant-numeric: tabular-nums;
+}

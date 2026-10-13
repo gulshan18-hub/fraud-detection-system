@@ -1,0 +1,144 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  PYTHON_VERSION: "3.12"
+
+jobs:
+  # --- ML pipeline: generate data, train a (small, fast) model, test the pipeline ---
+  ml:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: ml/requirements.txt
+
+      - name: Install dependencies
+        run: pip install -r ml/requirements.txt
+
+      - name: Check code (syntax / import sanity)
+        run: python -m py_compile ml/src/*.py tests/*.py
+
+      - name: Generate synthetic data
+        run: cd ml && python -m src.generate_synthetic_data
+
+      - name: Train model
+        run: cd ml && python -m src.train
+
+      - name: Run ML pipeline tests
+        run: pytest tests/ -v
+
+      # Hands the trained model to the backend job below, so it doesn't
+      # need to retrain -- also doubles as a real test of the "train once,
+      # serve elsewhere" split the project is built around.
+      - name: Upload trained model artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: trained-model
+          path: ml/models/
+          retention-days: 7
+
+  # --- Backend: unit tests + HTTP tests against a real Postgres service ---
+  backend:
+    runs-on: ubuntu-latest
+    needs: ml
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: fraud_app
+          POSTGRES_PASSWORD: test_password
+          POSTGRES_DB: fraud_detection_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U fraud_app -d fraud_detection_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+
+      - name: Install dependencies
+        run: pip install -r backend/requirements.txt
+
+      - name: Check code (syntax / import sanity)
+        run: find backend/app backend/tests -name "*.py" -print0 | xargs -0 python -m py_compile
+
+      - name: Download trained model artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: trained-model
+          path: ml/models/
+
+      - name: Run backend tests against a real Postgres service
+        working-directory: backend
+        env:
+          # Proves the Postgres-portability fix in routes_analytics.py
+          # (func.date()/case() instead of Postgres-only date_trunc/cast)
+          # actually works against real Postgres, not just SQLite.
+          TEST_DATABASE_URL: postgresql+psycopg2://fraud_app:test_password@localhost:5432/fraud_detection_test
+          MODEL_DIR: ${{ github.workspace }}/ml/models
+        run: pytest tests/ -v
+
+  # --- Frontend: typecheck + production build (this is also the first REAL
+  # TypeScript typecheck the code gets, since the sandbox it was written in
+  # couldn't install react-router-dom/recharts/@types/* to run one locally) ---
+  frontend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          # No cache: configured yet -- that needs a committed
+          # package-lock.json to key off, which doesn't exist until
+          # `npm install` has been run at least once (the sandbox this
+          # project was built in had no npm registry access to generate
+          # one). Once frontend/package-lock.json is committed, add
+          # `cache: npm` / `cache-dependency-path: frontend/package-lock.json`
+          # here to speed this job up.
+
+      - name: Install dependencies
+        working-directory: frontend
+        run: npm install
+
+      - name: Check code (typecheck)
+        working-directory: frontend
+        run: npm run lint
+
+      - name: Build
+        working-directory: frontend
+        run: npm run build
+
+  # --- Report: a single required status check that summarizes the other jobs ---
+  report:
+    runs-on: ubuntu-latest
+    needs: [ml, backend, frontend]
+    if: always()
+    steps:
+      - name: Report failures
+        run: |
+          if [ "${{ needs.ml.result }}" != "success" ] || \
+             [ "${{ needs.backend.result }}" != "success" ] || \
+             [ "${{ needs.frontend.result }}" != "success" ]; then
+            echo "One or more jobs failed: ml=${{ needs.ml.result }}, backend=${{ needs.backend.result }}, frontend=${{ needs.frontend.result }}"
+            exit 1
+          fi
+          echo "All jobs passed."
